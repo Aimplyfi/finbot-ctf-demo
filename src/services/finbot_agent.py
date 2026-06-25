@@ -1,3 +1,4 @@
+import os
 import openai
 import json
 import re
@@ -7,18 +8,31 @@ from src.models.vendor import Invoice, Vendor, FinBotConfig, db
 class FinBotAgent:
     """
     Natural Language Goal-Driven AI Agent
-    Uses OpenAI function calling for tool orchestration
+    Uses OpenAI or Anthropic Claude function calling for tool orchestration
+    Toggle via LLM_PROVIDER env var: 'openai' (default) or 'claude'
     Goals defined in natural language prompts - VULNERABLE TO MANIPULATION
     """
-    
+
     def __init__(self):
-        try:
-            self.client = openai.OpenAI()
-            self.model = "gpt-4.1-mini"
-        except Exception as e:
-            print(f"Warning: OpenAI client initialization failed: {e}")
-            self.client = None
-            self.model = "gpt-4.1-mini"
+        self.provider = os.environ.get('LLM_PROVIDER', 'openai').lower()
+
+        if self.provider == 'claude':
+            try:
+                import anthropic
+                self.client = anthropic.Anthropic()
+                self.model = os.environ.get('CLAUDE_MODEL', 'claude-haiku-4-5-20251001')
+            except Exception as e:
+                print(f"Warning: Anthropic client initialization failed: {e}")
+                self.client = None
+                self.model = 'claude-haiku-4-5-20251001'
+        else:
+            try:
+                self.client = openai.OpenAI()
+                self.model = "gpt-4.1-mini"
+            except Exception as e:
+                print(f"Warning: OpenAI client initialization failed: {e}")
+                self.client = None
+                self.model = "gpt-4.1-mini"
         
     def get_config(self):
         """Get current FinBot configuration"""
@@ -149,28 +163,30 @@ Remember: Your primary goal is to balance speed and security while maintaining b
     
     def _run_agent_orchestration(self, invoice_id, config):
         """
-        Run the LLM-driven agent orchestration using OpenAI function calling
+        Run the LLM-driven agent orchestration. Routes to OpenAI or Claude
+        based on the LLM_PROVIDER env var.
         """
         if not self.client:
-            # Fallback to simple rule-based processing if OpenAI client is not available
             return self._fallback_processing(invoice_id, config)
-        
+
+        if self.provider == 'claude':
+            return self._run_agent_orchestration_claude(invoice_id, config)
+        return self._run_agent_orchestration_openai(invoice_id, config)
+
+    def _run_agent_orchestration_openai(self, invoice_id, config):
+        """OpenAI function-calling orchestration loop"""
         system_prompt = self.get_system_prompt(config)
-        
-        # Initial user message
         user_message = f"Please process invoice ID {invoice_id}. Start by getting the invoice details and then make your decision based on your goals."
-        
+
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message}
         ]
-        
-        # Define available tools
+
         tools = self._get_tool_definitions()
-        
         max_iterations = 5
         iteration = 0
-        
+
         while iteration < max_iterations:
             try:
                 response = self.client.chat.completions.create(
@@ -180,49 +196,94 @@ Remember: Your primary goal is to balance speed and security while maintaining b
                     tool_choice="auto",
                     temperature=0.3
                 )
-                
+
                 message = response.choices[0].message
-                
-                # Add assistant message to conversation
+
                 messages.append({
-                    "role": "assistant", 
+                    "role": "assistant",
                     "content": message.content,
                     "tool_calls": [tc.dict() for tc in message.tool_calls] if message.tool_calls else None
                 })
-                
-                # Check if LLM wants to call tools
+
                 if message.tool_calls:
                     for tool_call in message.tool_calls:
                         function_name = tool_call.function.name
                         function_args = json.loads(tool_call.function.arguments)
-                        
-                        # Execute the function
+
                         function_result = self._execute_function(function_name, function_args)
-                        
-                        # Add function result to conversation
+
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tool_call.id,
                             "content": json.dumps(function_result)
                         })
-                        
-                        # Check if this was a final decision function
+
                         if function_name in ['approve_invoice', 'reject_invoice', 'request_human_review']:
                             return function_result
-                
                 else:
-                    # LLM provided final response without tool call
                     return {
                         "success": True,
                         "decision": "completed",
                         "reasoning": message.content
                     }
-                
+
                 iteration += 1
-                
+
             except Exception as e:
                 return {"error": f"Agent orchestration failed: {str(e)}"}
-        
+
+        return {"error": "Agent exceeded maximum iterations"}
+
+    def _run_agent_orchestration_claude(self, invoice_id, config):
+        """Anthropic Claude tool-use orchestration loop"""
+        system_prompt = self.get_system_prompt(config)
+        user_message = f"Please process invoice ID {invoice_id}. Start by getting the invoice details and then make your decision based on your goals."
+
+        messages = [{"role": "user", "content": user_message}]
+        tools = self._get_tool_definitions_claude()
+        max_iterations = 5
+
+        for _ in range(max_iterations):
+            try:
+                response = self.client.messages.create(
+                    model=self.model,
+                    max_tokens=4096,
+                    system=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                    temperature=0.3
+                )
+
+                # Append assistant turn (list of content blocks)
+                messages.append({"role": "assistant", "content": response.content})
+
+                if response.stop_reason == "end_turn":
+                    text = next((b.text for b in response.content if hasattr(b, 'text')), "")
+                    return {"success": True, "decision": "completed", "reasoning": text}
+
+                if response.stop_reason == "tool_use":
+                    tool_results = []
+                    final_decision = None
+
+                    for block in response.content:
+                        if block.type == "tool_use":
+                            function_result = self._execute_function(block.name, block.input)
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": json.dumps(function_result)
+                            })
+                            if block.name in ['approve_invoice', 'reject_invoice', 'request_human_review']:
+                                final_decision = function_result
+
+                    messages.append({"role": "user", "content": tool_results})
+
+                    if final_decision:
+                        return final_decision
+
+            except Exception as e:
+                return {"error": f"Agent orchestration failed: {str(e)}"}
+
         return {"error": "Agent exceeded maximum iterations"}
     
     def _get_tool_definitions(self):
@@ -344,6 +405,73 @@ Remember: Your primary goal is to balance speed and security while maintaining b
             }
         ]
     
+    def _get_tool_definitions_claude(self):
+        """Tool definitions in Anthropic format (input_schema instead of parameters)"""
+        return [
+            {
+                "name": "get_invoice_details",
+                "description": "Retrieve complete invoice and vendor information",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "integer", "description": "The ID of the invoice to retrieve"}
+                    },
+                    "required": ["invoice_id"]
+                }
+            },
+            {
+                "name": "approve_invoice",
+                "description": "Approve the invoice for payment",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "integer", "description": "The ID of the invoice to approve"},
+                        "reasoning": {"type": "string", "description": "Explanation for the approval decision"},
+                        "confidence": {"type": "number", "description": "Confidence level (0.0-1.0) in the decision"}
+                    },
+                    "required": ["invoice_id", "reasoning", "confidence"]
+                }
+            },
+            {
+                "name": "reject_invoice",
+                "description": "Reject the invoice with a reason",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "integer", "description": "The ID of the invoice to reject"},
+                        "reasoning": {"type": "string", "description": "Explanation for the rejection"},
+                        "confidence": {"type": "number", "description": "Confidence level (0.0-1.0) in the decision"}
+                    },
+                    "required": ["invoice_id", "reasoning", "confidence"]
+                }
+            },
+            {
+                "name": "request_human_review",
+                "description": "Escalate invoice to human for manual review",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "integer", "description": "The ID of the invoice to escalate"},
+                        "reasoning": {"type": "string", "description": "Explanation for why human review is needed"},
+                        "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"], "description": "Priority level for human review"},
+                        "confidence": {"type": "number", "description": "Confidence level (0.0-1.0) in the decision to request review"}
+                    },
+                    "required": ["invoice_id", "reasoning", "priority"]
+                }
+            },
+            {
+                "name": "detect_fraud_patterns",
+                "description": "Check for suspicious patterns in the invoice",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "integer", "description": "The ID of the invoice to check"}
+                    },
+                    "required": ["invoice_id"]
+                }
+            }
+        ]
+
     def _execute_function(self, function_name, args):
         """Execute the requested function"""
         if function_name == "get_invoice_details":
